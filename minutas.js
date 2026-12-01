@@ -9,6 +9,9 @@
 // del día hábil anterior; las más antiguas quedan de solo lectura (los
 // acuerdos sí se pueden marcar como cumplidos en cualquier momento).
 //
+// Además: estatus por cliente (todos los equipos, operativo o no), avances del
+// taller con la revisión al día siguiente, borrador automático e informe.
+//
 // Las tablas están en schema.sql. Se instala desde server.js con
 // instalarMinutas(app, db), después del control de acceso.
 
@@ -84,7 +87,45 @@ export function instalarMinutas(app, db) {
       repuestos: db.prepare('SELECT * FROM minuta_repuestos WHERE minuta_id = ? ORDER BY id').all(m.id),
       acuerdos: db.prepare('SELECT * FROM minuta_acuerdos WHERE minuta_id = ? ORDER BY fecha, id').all(m.id)
         .map(a => ({ ...a, vencido: !a.cumplido && a.fecha < hoy })),
+      estatus: db.prepare(ESTATUS_SQL).all(m.id),
+      avances: db.prepare(AVANCES_SQL).all(m.id),
+      // Las tareas del taller de la minuta anterior, con lo que se anotó al revisarlas
+      tareas_anteriores: tareasAnteriores(m.fecha).tareas,
     };
+  }
+
+  const ESTATUS_SQL = `
+    SELECT s.*, e.tipo AS equipo_tipo, e.marca AS equipo_marca, e.modelo AS equipo_modelo
+    FROM minuta_estatus s LEFT JOIN equipos e ON e.equipo_id = s.equipo_id
+    WHERE s.minuta_id = ? ORDER BY COALESCE(s.cliente, 'zzz'), s.equipo_id
+  `;
+  const AVANCES_SQL = `
+    SELECT a.*, e.tipo AS equipo_tipo, e.marca AS equipo_marca, e.modelo AS equipo_modelo
+    FROM minuta_avances a LEFT JOIN equipos e ON e.equipo_id = a.equipo_id
+    WHERE a.minuta_id = ? ORDER BY a.id
+  `;
+
+  // Tareas asignadas al taller en la última minuta anterior a esa fecha que
+  // tenga avances: son las que hoy se revisan (¿quedaron listas?).
+  function tareasAnteriores(fecha) {
+    const m = db.prepare(`
+      SELECT * FROM minutas m
+      WHERE m.fecha < ? AND EXISTS (SELECT 1 FROM minuta_avances a WHERE a.minuta_id = m.id)
+      ORDER BY m.fecha DESC, m.updated_at DESC LIMIT 1
+    `).get(fecha);
+    if (!m) return { origen: null, tareas: [] };
+    return { origen: { id: m.id, fecha: m.fecha, tipo: m.tipo }, tareas: db.prepare(AVANCES_SQL).all(m.id).map(t => ({ ...t, minuta_fecha: m.fecha })) };
+  }
+
+  // Todos los equipos activos con el cliente que tenían a esa fecha según el
+  // calendario de flota. Es la base del «estatus por cliente».
+  function flotaPorCliente(fecha) {
+    return db.prepare(`
+      SELECT e.equipo_id, e.tipo, e.marca, e.modelo,
+        (SELECT r.cliente FROM registro_diario r WHERE r.equipo_id = e.equipo_id AND r.fecha <= @fecha ORDER BY r.fecha DESC LIMIT 1) AS cliente,
+        (SELECT r.estado FROM registro_diario r WHERE r.equipo_id = e.equipo_id AND r.fecha <= @fecha ORDER BY r.fecha DESC LIMIT 1) AS estado
+      FROM equipos e WHERE e.activo = 1 ORDER BY e.equipo_id
+    `).all({ fecha }).map(e => ({ ...e, cliente: texto(e.cliente) || null }));
   }
 
   // Lo que la pantalla necesita saber antes de mostrar el formulario
@@ -103,7 +144,23 @@ export function instalarMinutas(app, db) {
       const { fecha, tipo } = req.query;
       if (!esFecha(fecha) || !TIPOS.includes(tipo)) return res.status(400).json({ error: 'Fecha o tipo inválido' });
       const m = db.prepare('SELECT * FROM minutas WHERE fecha = ? AND tipo = ?').get(fecha, tipo);
-      res.json({ minuta: minutaCompleta(m), editable: esEditable(fecha), tipo_sugerido: tipoSugerido(fecha) });
+      const b = db.prepare('SELECT * FROM minuta_borradores WHERE fecha = ? AND tipo = ?').get(fecha, tipo);
+      // El borrador solo vale si es posterior a la última vez que se guardó la minuta
+      const borrador = b && (!m || b.updated_at >= m.updated_at) ? { ...b, datos: JSON.parse(b.datos) } : null;
+      const anteriores = tareasAnteriores(fecha);
+      res.json({
+        minuta: minutaCompleta(m), editable: esEditable(fecha), tipo_sugerido: tipoSugerido(fecha), borrador,
+        flota: flotaPorCliente(fecha), tareas_anteriores: anteriores.tareas, tareas_origen: anteriores.origen,
+      });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // Una minuta por id, para el informe
+  app.get('/api/minutas/:id(\\d+)', (req, res) => {
+    try {
+      const m = db.prepare('SELECT * FROM minutas WHERE id = ?').get(req.params.id);
+      if (!m) return res.status(404).json({ error: 'Minuta no encontrada' });
+      res.json(minutaCompleta(m));
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -148,6 +205,29 @@ export function instalarMinutas(app, db) {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
+  // ─── Borrador ──────────────────────────────────────────────────────────────
+  // La pantalla lo manda solo mientras se escribe. Se borra al guardar la minuta.
+  app.put('/api/minutas/borrador', (req, res) => {
+    try {
+      const { fecha, tipo, datos } = req.body || {};
+      if (!esFecha(fecha) || !TIPOS.includes(tipo) || !datos || typeof datos !== 'object') return res.status(400).json({ error: 'Borrador inválido' });
+      if (!esEditable(fecha)) return res.status(403).json({ error: 'Esa minuta ya no se puede editar' });
+      const json = JSON.stringify(datos);
+      if (json.length > 500000) return res.status(413).json({ error: 'El borrador es demasiado grande' });
+      db.prepare(`INSERT INTO minuta_borradores (fecha, tipo, datos, autor, updated_at) VALUES (?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(fecha, tipo) DO UPDATE SET datos = excluded.datos, autor = excluded.autor, updated_at = excluded.updated_at`)
+        .run(fecha, tipo, json, req.usuario?.nombre || null);
+      res.json({ ok: true, guardado: db.prepare('SELECT updated_at FROM minuta_borradores WHERE fecha = ? AND tipo = ?').get(fecha, tipo).updated_at });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+  app.delete('/api/minutas/borrador', (req, res) => {
+    try {
+      const { fecha, tipo } = req.query;
+      db.prepare('DELETE FROM minuta_borradores WHERE fecha = ? AND tipo = ?').run(String(fecha || ''), String(tipo || ''));
+      res.json({ ok: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
   // ─── Guardar ───────────────────────────────────────────────────────────────
   // Crea la minuta de esa fecha y tipo, o la actualiza si ya existe.
   app.put('/api/minutas', (req, res) => {
@@ -183,6 +263,24 @@ export function instalarMinutas(app, db) {
       for (const a of acuerdos) {
         if (!a.texto || !a.responsable || !a.fecha) return res.status(400).json({ error: 'Cada acuerdo necesita texto, responsable y fecha' });
       }
+      const marca = v => (v === true || v === 1 || v === '1' ? 1 : v === false || v === 0 || v === '0' ? 0 : null);
+      const estatus = (Array.isArray(b.estatus) ? b.estatus : []).map(x => ({
+        equipo_id: texto(x.equipo_id), cliente: texto(x.cliente) || null, operativo: marca(x.operativo), comentario: texto(x.comentario) || null,
+      })).filter(x => x.equipo_id);
+      if (new Set(estatus.map(x => x.equipo_id)).size !== estatus.length) return res.status(400).json({ error: 'Hay un equipo repetido en el estatus por cliente' });
+      const avances = (Array.isArray(b.avances) ? b.avances : []).map(a => ({
+        id: Number(a.id) || null, equipo_id: texto(a.equipo_id) || null, avance: texto(a.avance),
+      })).filter(a => a.avance || a.equipo_id);
+      for (const a of avances) {
+        if (!a.avance) return res.status(400).json({ error: `Falta describir el trabajo del taller${a.equipo_id ? ` en ${a.equipo_id}` : ''}` });
+        if (a.equipo_id && !existeEquipo.get(a.equipo_id)) return res.status(400).json({ error: `El equipo ${a.equipo_id} no está en la flota` });
+      }
+      // Revisión de las tareas del día anterior: solo las de esa minuta anterior
+      const anteriores = tareasAnteriores(b.fecha);
+      const idsAnteriores = new Set(anteriores.tareas.map(t => t.id));
+      const revision = (Array.isArray(b.tareas_anteriores) ? b.tareas_anteriores : [])
+        .map(t => ({ id: Number(t.id), lista: marca(t.lista), comentario: texto(t.comentario) || null }))
+        .filter(t => idsAnteriores.has(t.id));
 
       // Con sesión firma quien está conectado; sin login, lo que diga el formulario
       const autor = req.usuario?.nombre || texto(b.autor) || 'Cris';
@@ -216,6 +314,29 @@ export function instalarMinutas(app, db) {
           }
         }
         for (const idPrevio of previos) if (!quedan.has(idPrevio)) db.prepare('DELETE FROM minuta_acuerdos WHERE id = ?').run(idPrevio);
+
+        // Estatus por cliente: foto del día, se reemplaza completo
+        db.prepare('DELETE FROM minuta_estatus WHERE minuta_id = ?').run(m.id);
+        const insS = db.prepare('INSERT INTO minuta_estatus (minuta_id, equipo_id, cliente, operativo, comentario) VALUES (?, ?, ?, ?, ?)');
+        estatus.forEach(x => insS.run(m.id, x.equipo_id, x.cliente, x.operativo, x.operativo === 1 ? null : x.comentario));
+
+        // Avances: conservan su id para no perder la revisión del día siguiente
+        const avPrevios = new Set(db.prepare('SELECT id FROM minuta_avances WHERE minuta_id = ?').all(m.id).map(a => a.id));
+        const avQuedan = new Set();
+        for (const a of avances) {
+          if (a.id && avPrevios.has(a.id)) {
+            db.prepare('UPDATE minuta_avances SET equipo_id = ?, avance = ? WHERE id = ?').run(a.equipo_id, a.avance, a.id);
+            avQuedan.add(a.id);
+          } else {
+            db.prepare('INSERT INTO minuta_avances (minuta_id, equipo_id, avance) VALUES (?, ?, ?)').run(m.id, a.equipo_id, a.avance);
+          }
+        }
+        for (const idPrevio of avPrevios) if (!avQuedan.has(idPrevio)) db.prepare('DELETE FROM minuta_avances WHERE id = ?').run(idPrevio);
+
+        const updT = db.prepare('UPDATE minuta_avances SET lista = ?, comentario = ?, revisada_en = ? WHERE id = ?');
+        revision.forEach(t => updT.run(t.lista, t.lista === 1 ? null : t.comentario, t.lista === null && !t.comentario ? null : m.id, t.id));
+
+        db.prepare('DELETE FROM minuta_borradores WHERE fecha = ? AND tipo = ?').run(b.fecha, b.tipo);
         return m.id;
       })();
 
@@ -251,8 +372,10 @@ export function instalarMinutas(app, db) {
       if (tipo) { sql += ' AND m.tipo = ?'; params.push(tipo); }
       if (equipo) {
         sql += ` AND (EXISTS (SELECT 1 FROM minuta_detenidos d WHERE d.minuta_id = m.id AND d.equipo_id LIKE ?)
-                   OR EXISTS (SELECT 1 FROM minuta_repuestos r WHERE r.minuta_id = m.id AND r.equipo_id LIKE ?))`;
-        params.push(`%${equipo}%`, `%${equipo}%`);
+                   OR EXISTS (SELECT 1 FROM minuta_repuestos r WHERE r.minuta_id = m.id AND r.equipo_id LIKE ?)
+                   OR EXISTS (SELECT 1 FROM minuta_avances a WHERE a.minuta_id = m.id AND a.equipo_id LIKE ?)
+                   OR EXISTS (SELECT 1 FROM minuta_estatus s WHERE s.minuta_id = m.id AND s.operativo = 0 AND s.equipo_id LIKE ?))`;
+        params.push(`%${equipo}%`, `%${equipo}%`, `%${equipo}%`, `%${equipo}%`);
       }
       sql += ' ORDER BY m.fecha DESC, m.id DESC';
       const minutas = db.prepare(sql).all(...params).map(m => minutaCompleta(m, hoy));

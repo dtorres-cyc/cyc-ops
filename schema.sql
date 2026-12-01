@@ -135,3 +135,39 @@ CREATE TABLE IF NOT EXISTS minuta_acuerdos (
   cumplido_en TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_minuta_acuerdos ON minuta_acuerdos(minuta_id);
+
+-- Estatus por cliente: cada equipo de la flota, operativo o no, con un
+-- comentario cuando no lo está. cliente es el que tenía el equipo ese día.
+CREATE TABLE IF NOT EXISTS minuta_estatus (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  minuta_id   INTEGER NOT NULL REFERENCES minutas(id),
+  equipo_id   TEXT NOT NULL,
+  cliente     TEXT,
+  operativo   INTEGER,                            -- 1 operativo, 0 no operativo, NULL sin marcar
+  comentario  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_minuta_estatus ON minuta_estatus(minuta_id);
+
+-- Avances del día del taller: en qué equipo se trabaja y qué se hizo.
+-- Al día siguiente se revisan como «tareas del día anterior»: lista y comentario.
+CREATE TABLE IF NOT EXISTS minuta_avances (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  minuta_id   INTEGER NOT NULL REFERENCES minutas(id),
+  equipo_id   TEXT,
+  avance      TEXT NOT NULL,
+  lista       INTEGER,                            -- revisión del día siguiente: 1 lista, 0 no, NULL sin revisar
+  comentario  TEXT,                               -- por qué no quedó lista
+  revisada_en INTEGER                             -- minuta en que se revisó
+);
+CREATE INDEX IF NOT EXISTS idx_minuta_avances ON minuta_avances(minuta_id);
+
+-- Borrador de la minuta mientras se escribe: se guarda solo, para no perder
+-- lo escrito si se cierra la página. Se borra al guardar la minuta.
+CREATE TABLE IF NOT EXISTS minuta_borradores (
+  fecha       TEXT NOT NULL,
+  tipo        TEXT NOT NULL,
+  datos       TEXT NOT NULL,                      -- JSON con el formulario completo
+  autor       TEXT,
+  updated_at  TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY (fecha, tipo)
+);
