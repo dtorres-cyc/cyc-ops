@@ -91,3 +91,58 @@ details.mn-minuta summary::-webkit-details-marker { display: none; }
   /* El botón flotante del menú común queda abajo a la izquierda: se le deja su espacio */
   html.cyc-nav-on .mn-guardar { padding-left: 68px; }
 }
+
+/* Estatus por cliente y revisión de tareas: una fila por equipo con dos botones */
+.mn-resumen { display: inline-flex; gap: 6px; flex-wrap: wrap; text-transform: none; letter-spacing: 0; }
+.mn-cliente { border: 1px solid var(--border); border-radius: var(--radius-sm); margin-bottom: 12px; overflow: hidden; background: var(--bg-primary); }
+.mn-cliente-cab { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; background: var(--bg-card-hover); font-size: 14px; }
+.mn-cliente-cab .mn-todos { margin-left: auto; }
+.mn-est { display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; align-items: center; padding: 10px 12px; border-top: 1px solid var(--border); border-left: 4px solid transparent; }
+#mnTareas .mn-est { border: 1px solid var(--border); border-left-width: 4px; border-radius: var(--radius-sm); margin-bottom: 8px; background: var(--bg-primary); }
+.mn-est.ok { border-left-color: var(--st-arrendado); }
+.mn-est.no { border-left-color: var(--st-fuera-servicio); }
+.mn-est-equipo { min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+.mn-est-equipo span { color: var(--text-secondary); font-weight: 500; }
+.mn-est-botones { display: flex; gap: 6px; }
+.mn-est-botones button { font: inherit; font-size: 13px; font-weight: 600; padding: 8px 12px; min-height: 40px; border-radius: var(--cyc-r-pill); border: 1px solid var(--border); background: var(--bg-card); color: var(--text-secondary); cursor: pointer; white-space: nowrap; }
+.mn-est-botones .mn-btn-ok[aria-pressed=true] { background: var(--st-arrendado-bg); border-color: var(--st-arrendado); color: var(--st-arrendado); }
+.mn-est-botones .mn-btn-no[aria-pressed=true] { background: var(--st-fuera-servicio-bg); border-color: var(--st-fuera-servicio); color: var(--st-fuera-servicio); }
+.mn-form .mn-est-com { grid-column: 1 / -1; }
+.mn-item.avance { grid-template-columns: 1.2fr 2.4fr auto; }
+
+.mn-aviso.borrador { border-left-color: var(--accent); }
+.mn-borrador-estado { font-size: 12px; color: var(--text-secondary); }
+
+/* Informe */
+.mn-inf-cab { margin-bottom: 16px; }
+.mn-inf-cab h2 { font-size: 22px; margin: 4px 0 6px; }
+.mn-inf-sup { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; color: var(--text-secondary); }
+.mn-inf-sec { margin-top: 22px; }
+.mn-inf-sec h4 { font-size: 13px; margin: 12px 0 6px; display: flex; gap: 8px; align-items: center; }
+.mn-tabla { width: 100%; border-collapse: collapse; font-size: 13px; }
+.mn-tabla td { padding: 7px 8px; border-top: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
+.mn-tabla td { width: 40%; }
+.mn-tabla td.mn-td-estado { width: 1%; white-space: nowrap; }
+.mn-tabla tr.no td { background: var(--st-fuera-servicio-bg); }
+.mn-gris { color: var(--text-secondary); }
+
+@media (max-width: 768px) {
+  .mn-est { grid-template-columns: 1fr; }
+  .mn-est-botones button { flex: 1; }
+  .mn-item.avance { grid-template-columns: 1fr; }
+  .mn-cliente-cab .mn-todos { margin-left: 0; }
+  .mn-tabla td.mn-td-estado { white-space: normal; }
+}
+
+/* Al imprimir el informe solo sale el informe */
+@media print {
+  body.mn-imprimiendo * { visibility: hidden !important; }
+  body.mn-imprimiendo #mnInforme, body.mn-imprimiendo #mnInforme * { visibility: visible !important; }
+  body.mn-imprimiendo #mnInforme { position: absolute; left: 0; top: 0; width: 100%; }
+  body.mn-imprimiendo .mn-no-print, body.mn-imprimiendo .mn-check { display: none !important; }
+  body.mn-imprimiendo .mn-informe { border: 0; padding: 0; }
+  .mn-inf-cliente, .mn-tabla tr { break-inside: avoid; }
+}
+
+/* El atributo hidden gana sobre el display de los botones */
+#panel-minutas [hidden] { display: none !important; }
