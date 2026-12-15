@@ -40,6 +40,7 @@
       { label: 'Cotizador',         app: 'hub', path: '/cotizador' },
       { label: 'Envío de Flota',    app: 'hub', path: '/flota' },
       { label: 'Pipeline CRM',      app: 'hub', path: '/informe/index.html#crm' },
+      { label: 'Conversaciones WhatsApp', app: 'hub', path: '/conversaciones' },
       { label: 'Informe Comercial', children: [
         { label: 'Estado de arriendo',  app: 'hub', path: '/informe/index.html#flota' },
         { label: 'Gestión de contratos', app: 'hub', path: '/informe/index.html#arriendo' },
