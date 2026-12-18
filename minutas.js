@@ -15,7 +15,15 @@
 // Las tablas están en schema.sql. Se instala desde server.js con
 // instalarMinutas(app, db), después del control de acceso.
 
+import { correoListo, enviarCorreo } from './correo.js';
+
 const TIPOS = ['diaria', 'lunes', 'presentacion'];
+const NOMBRE_TIPO = { diaria: 'Diaria', lunes: 'Lunes', presentacion: 'Presentación' };
+// A quiénes se manda la minuta con el botón «Enviar por correo»: Luca, Nicole,
+// Cristóbal y Diego. Se puede cambiar sin tocar código con MINUTAS_DESTINATARIOS.
+const DESTINATARIOS = () => (process.env.MINUTAS_DESTINATARIOS || 'lciuffardi@tcyc.cl,nosorio@tcyc.cl,cmunoz@tcyc.cl,dtorres@tcyc.cl')
+  .split(',').map(e => e.trim()).filter(Boolean);
+const OPS_URL = (process.env.CYC_OPS_URL || 'https://cyc-ops-production.up.railway.app').replace(/\/+$/, '');
 const ESTADOS_REPUESTO = ['por pedir', 'pedido', 'en tránsito', 'recibido'];
 const ASISTENTES = ['Diego', 'Cris', 'Héctor', 'Alfredo'];
 
@@ -47,6 +55,12 @@ const texto = v => String(v ?? '').trim();
 const fechaONull = v => (esFecha(v) ? v : null);
 
 export function instalarMinutas(app, db) {
+  // Cuándo y a quiénes se envió la minuta por correo (columnas agregadas después)
+  const cols = new Set(db.prepare('PRAGMA table_info(minutas)').all().map(c => c.name));
+  for (const [col, tipo] of [['enviada_en', 'TEXT'], ['enviada_por', 'TEXT'], ['enviada_a', 'TEXT']]) {
+    if (!cols.has(col)) db.exec(`ALTER TABLE minutas ADD COLUMN ${col} ${tipo}`);
+  }
+
   // ─── Lectura ───────────────────────────────────────────────────────────────
   const DETENIDOS_SQL = `
     SELECT d.*, e.tipo AS equipo_tipo, e.marca AS equipo_marca, e.modelo AS equipo_modelo, e.patente AS equipo_patente
@@ -135,6 +149,7 @@ export function instalarMinutas(app, db) {
       hoy, tipo_sugerido: tipoSugerido(hoy), editable_desde: diaHabilAnterior(hoy),
       tipos: TIPOS, estados_repuesto: ESTADOS_REPUESTO, asistentes: ASISTENTES,
       autor: req.usuario?.nombre || null,
+      correo: { listo: correoListo(), destinatarios: DESTINATARIOS() },
     });
   });
 
@@ -355,6 +370,27 @@ export function instalarMinutas(app, db) {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
+  // ─── Enviar por correo ─────────────────────────────────────────────────────
+  // Manda el informe de una minuta ya guardada a Luca, Nicole, Cristóbal y
+  // Diego. Se puede reenviar: queda anotada la última vez.
+  app.post('/api/minutas/:id(\\d+)/enviar', async (req, res) => {
+    try {
+      const m = minutaCompleta(db.prepare('SELECT * FROM minutas WHERE id = ?').get(req.params.id));
+      if (!m) return res.status(404).json({ error: 'Minuta no encontrada' });
+      if (!correoListo()) return res.status(503).json({ error: 'El envío de correo no está configurado en el servidor' });
+      const para = DESTINATARIOS();
+      const titulo = `${NOMBRE_TIPO[m.tipo]} · ${mayuscula(fechaLargaServidor(m.fecha))}`;
+      await enviarCorreo({ para, asunto: `Minuta de operaciones — ${titulo}`, html: correoDeMinuta(m, titulo), nombreRemitente: 'Minutas CyC' });
+      const por = req.usuario?.nombre || null;
+      db.prepare(`UPDATE minutas SET enviada_en = datetime('now'), enviada_por = ?, enviada_a = ? WHERE id = ?`).run(por, para.join(', '), m.id);
+      const fila = db.prepare('SELECT enviada_en, enviada_por, enviada_a FROM minutas WHERE id = ?').get(m.id);
+      res.json({ ok: true, ...fila });
+    } catch (e) {
+      console.error('[minutas] Error al enviar por correo:', e.message);
+      res.status(502).json({ error: e.message });
+    }
+  });
+
   // ─── Historial ─────────────────────────────────────────────────────────────
   // ?tipo=&equipo=&desde=&hasta=  Por defecto, los últimos 30 días.
   // dias_sin_minuta: días hábiles del rango sin ninguna minuta, contados desde
@@ -423,4 +459,70 @@ export function instalarMinutas(app, db) {
       });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
+}
+
+// ─── Correo de la minuta ─────────────────────────────────────────────────────
+// HTML con estilos en línea (los clientes de correo ignoran las hojas de estilo).
+const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+const DIAS = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+function fechaLargaServidor(fecha) {
+  const d = new Date(`${fecha}T12:00:00Z`);
+  return `${DIAS[d.getUTCDay()]} ${d.getUTCDate()} de ${MESES[d.getUTCMonth()]}`;
+}
+const fechaCortaServidor = fecha => (fecha ? `${Number(fecha.slice(8, 10))}/${Number(fecha.slice(5, 7))}` : '');
+const mayuscula = t => t.charAt(0).toUpperCase() + t.slice(1);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const conSaltos = v => esc(v).replace(/\n/g, '<br>');
+const nombreEquipo = x => [x.equipo_tipo, x.equipo_marca, x.equipo_modelo].filter(Boolean).join(' ');
+
+function correoDeMinuta(m, titulo) {
+  const NARANJA = '#E87722', GRIS = '#6b7280', BORDE = '#e5e7eb';
+  const pill = (txt, color, fondo) => `<span style="display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600;color:${color};background:${fondo}">${txt}</span>`;
+  const verde = t => pill(t, '#166534', '#dcfce7'), rojo = t => pill(t, '#991b1b', '#fee2e2'), gris = t => pill(t, '#374151', '#f3f4f6');
+  const td = (html, extra = '') => `<td style="padding:7px 8px;border-bottom:1px solid ${BORDE};font-size:13px;vertical-align:top;${extra}">${html}</td>`;
+  const tabla = filas => `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse">${filas.join('')}</table>`;
+  const vacio = t => `<p style="margin:0;color:${GRIS};font-size:13px">${t}</p>`;
+  const seccion = (t, cuerpo) => `<tr><td style="padding:18px 28px 0"><h3 style="margin:0 0 8px;font-size:15px;color:#111827;border-bottom:2px solid ${NARANJA};padding-bottom:4px">${t}</h3>${cuerpo}</td></tr>`;
+  const equipo = x => `<b>${esc(x.equipo_id || 'General')}</b> <span style="color:${GRIS}">${esc(nombreEquipo(x))}</span>`;
+
+  const est = m.estatus || [];
+  const ok = est.filter(x => x.operativo === 1).length, no = est.filter(x => x.operativo === 0);
+  const tareas = m.tareas_anteriores || [];
+  const listas = tareas.filter(t => t.lista === 1).length;
+  const kpi = (valor, txt, alerta) => `<td align="center" style="padding:10px;background:${alerta ? '#fef2f2' : '#f9fafb'};border:1px solid ${BORDE}"><div style="font-size:20px;font-weight:700;color:${alerta ? '#b91c1c' : '#111827'}">${valor}</div><div style="font-size:11px;color:${GRIS}">${txt}</div></td>`;
+
+  // Del estatus se detallan solo los equipos no operativos, agrupados por cliente
+  const porCliente = new Map();
+  no.forEach(x => { const c = x.cliente || 'Sin cliente'; if (!porCliente.has(c)) porCliente.set(c, []); porCliente.get(c).push(x); });
+  const estatusHtml = no.length
+    ? [...porCliente.entries()].map(([c, lista]) => `<p style="margin:8px 0 4px;font-weight:600;font-size:13px">${esc(c)}</p>${tabla(lista.map(x => `<tr>${td(equipo(x))}${td(esc(x.comentario || ''))}</tr>`))}`).join('')
+    : vacio(est.length ? 'Todos los equipos marcados están operativos.' : 'Sin estatus registrado.');
+
+  return `<!DOCTYPE html><html><body style="margin:0;padding:0;background:#f3f4f6;font-family:Arial,Helvetica,sans-serif;color:#111827">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f4f6;padding:20px 0"><tr><td align="center">
+<table role="presentation" width="640" cellpadding="0" cellspacing="0" style="max-width:640px;width:100%;background:#ffffff;border-radius:8px;overflow:hidden">
+  <tr><td style="background:${NARANJA};padding:18px 28px">
+    <div style="color:#fff;font-size:12px;letter-spacing:.5px;text-transform:uppercase">Transportes CyC · Minuta de operaciones</div>
+    <div style="color:#fff;font-size:20px;font-weight:700;margin-top:4px">${esc(titulo)}</div>
+  </td></tr>
+  <tr><td style="padding:14px 28px 0;font-size:13px;color:${GRIS}">Registra ${esc(m.autor || '—')} · Asisten ${esc(m.asistentes.join(', ') || '—')}</td></tr>
+  <tr><td style="padding:14px 28px 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="6"><tr>
+    ${kpi(`${ok}/${est.length}`, 'Equipos operativos')}
+    ${kpi(no.length, 'No operativos', no.length > 0)}
+    ${kpi(tareas.length ? `${listas}/${tareas.length}` : '—', 'Tareas de ayer listas')}
+    ${kpi((m.avances || []).length, 'Trabajos del taller hoy')}
+  </tr></table></td></tr>
+  ${seccion('Equipos no operativos', estatusHtml)}
+  ${seccion('Tareas del día anterior', tareas.length ? tabla(tareas.map(t => `<tr>${td(`<b>${esc(t.equipo_id || 'General')}</b> <span style="color:${GRIS}">${esc(t.avance)}</span>`)}${td(t.lista === 1 ? verde('Lista') : t.lista === 0 ? rojo('No quedó lista') : gris('Sin revisar'), 'white-space:nowrap')}${td(esc(t.comentario || ''))}</tr>`)) : vacio('No había tareas del taller en la minuta anterior.'))}
+  ${seccion('Avances del día del taller', (m.avances || []).length ? tabla(m.avances.map(a => `<tr>${td(equipo(a))}${td(esc(a.avance))}</tr>`)) : vacio('Sin trabajos anotados.'))}
+  ${seccion('Equipos detenidos', m.detenidos.length ? tabla(m.detenidos.map(d => `<tr>${td(`${equipo(d)}<br><span style="color:${GRIS}">${esc(d.causa)}</span>`)}${td(`Desde el ${fechaCortaServidor(d.detenido_desde)} (${d.dias_detenido} d)${d.estimado_operativo ? `<br>Vuelta estimada: ${fechaCortaServidor(d.estimado_operativo)}` : ''}`, 'white-space:nowrap;color:' + GRIS)}</tr>`)) : vacio('Ninguno.'))}
+  ${seccion('Repuestos', m.repuestos.length ? tabla(m.repuestos.map(r => `<tr>${td(`<b>${esc(r.equipo_id || 'General')}</b> ${esc(r.repuesto)}`)}${td(gris(esc(r.estado)), 'white-space:nowrap')}${td(r.fecha_estimada ? `Estimado: ${fechaCortaServidor(r.fecha_estimada)}` : '', 'white-space:nowrap;color:' + GRIS)}</tr>`)) : vacio('Ninguno.'))}
+  ${m.trabajos_del_dia ? seccion('Trabajos del día', `<p style="margin:0;font-size:13px;line-height:1.5">${conSaltos(m.trabajos_del_dia)}</p>`) : ''}
+  ${m.novedades ? seccion('Novedades', `<p style="margin:0;font-size:13px;line-height:1.5">${conSaltos(m.novedades)}</p>`) : ''}
+  ${seccion('Acuerdos', m.acuerdos.length ? tabla(m.acuerdos.map(a => `<tr>${td(esc(a.texto))}${td(esc(a.responsable), 'white-space:nowrap')}${td(`${fechaCortaServidor(a.fecha)} ${a.cumplido ? verde('Cumplido') : a.vencido ? rojo('Vencido') : ''}`, 'white-space:nowrap')}</tr>`)) : vacio('Ninguno.'))}
+  <tr><td style="padding:22px 28px">
+    <a href="${OPS_URL}/#minutas" style="display:inline-block;background:${NARANJA};color:#fff;text-decoration:none;font-weight:600;font-size:13px;padding:9px 16px;border-radius:6px">Abrir minutas en Operaciones</a>
+  </td></tr>
+  <tr><td style="background:#f9fafb;padding:12px 28px;border-top:1px solid ${BORDE};font-size:11px;color:${GRIS};text-align:center">Correo enviado desde el módulo de Operaciones de Transportes CyC.</td></tr>
+</table></td></tr></table></body></html>`;
 }

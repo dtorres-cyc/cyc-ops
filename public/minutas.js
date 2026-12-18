@@ -1,7 +1,8 @@
 /* Minutas de operaciones: pantalla del panel #panel-minutas.
    Tres vistas: Estado actual (lo que Cris proyecta y Diego revisa), Nueva
    minuta (pensada para llenarse en el celular) e Historial. Al guardar se
-   muestra el informe de la minuta, desde donde se puede volver a editarla.
+   muestra el informe de la minuta, desde donde se puede volver a editarla o
+   enviarla por correo (a Luca, Nicole, Cristóbal y Diego).
    Mientras se escribe, la minuta se guarda sola como borrador (en el
    servidor y en este navegador) para no perderla si se cierra la página.
    Usa escHtml() y toast() de index.html. El servidor está en /minutas.js. */
@@ -594,8 +595,10 @@ const Minutas = (() => {
     $('mnInforme').innerHTML = `
       <div class="mn-acciones mn-no-print" style="margin-bottom:16px">
         ${m.editable ? `<button type="button" class="btn btn-primary btn-sm" onclick="Minutas.editar('${m.fecha}', '${m.tipo}')">Editar minuta</button>` : ''}
+        <button type="button" class="btn btn-sm" id="mnEnviarCorreo" onclick="Minutas.enviarCorreo(${m.id})">${m.enviada_en ? 'Reenviar por correo' : 'Enviar por correo'}</button>
         <button type="button" class="btn btn-sm" onclick="Minutas.imprimir()">Imprimir / PDF</button>
         <button type="button" class="btn btn-sm" onclick="Minutas.ver('estado')">Volver al estado actual</button>
+        <span class="mn-nota" id="mnEnviada">${textoEnviada(m)}</span>
         ${m.editable ? '' : '<span class="mn-nota">Esta minuta ya no se puede editar: solo la de hoy y la del día hábil anterior.</span>'}
       </div>
       <article class="mn-card mn-informe">
@@ -624,6 +627,33 @@ const Minutas = (() => {
         ${seccion('Acuerdos', m.acuerdos.map(a => filaAcuerdo(a, false)).join('') || vacio('Ninguno.'))}
       </article>`;
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  // ─── Enviar por correo ─────────────────────────────────────────────────────
+  // «Enviada el 18/12 a las 10:32 por Cris». enviada_en viene en UTC desde SQLite.
+  function textoEnviada(m) {
+    if (!m.enviada_en) return '';
+    const d = new Date(m.enviada_en.replace(' ', 'T') + 'Z');
+    const cuando = d.toLocaleString('es-CL', { timeZone: 'America/Santiago', day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return `Enviada por correo el ${escHtml(cuando)}${m.enviada_por ? ` por ${escHtml(m.enviada_por)}` : ''}`;
+  }
+
+  async function enviarCorreo(id) {
+    const para = ctx?.correo?.destinatarios || [];
+    if (ctx?.correo && !ctx.correo.listo) { toast('El envío de correo todavía no está configurado en el servidor', 'error'); return; }
+    if (!confirm(`¿Enviar esta minuta por correo a:\n${para.join('\n')}?`)) return;
+    const boton = $('mnEnviarCorreo');
+    if (boton) { boton.disabled = true; boton.textContent = 'Enviando…'; }
+    try {
+      const r = await enviar('POST', `/api/minutas/${id}/enviar`, {});
+      toast('Minuta enviada por correo');
+      if (boton) boton.textContent = 'Reenviar por correo';
+      const nota = $('mnEnviada');
+      if (nota) nota.innerHTML = textoEnviada(r);
+    } catch (e) {
+      toast(e.message, 'error');
+      if (boton) boton.textContent = 'Enviar por correo';
+    } finally { if (boton) boton.disabled = false; }
   }
 
   // Imprime solo el informe (el navegador permite guardarlo como PDF)
@@ -708,5 +738,5 @@ const Minutas = (() => {
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') guardarBorradorYa(true); });
   });
 
-  return { abrir, ver, cumplir, agregar, quitar: quitar_, copiarAnterior, sugerir, editar, marcar, todosOperativos, revisar, pasarPendientes, descartarBorrador, verInforme, imprimir };
+  return { abrir, ver, cumplir, agregar, quitar: quitar_, copiarAnterior, sugerir, editar, marcar, todosOperativos, revisar, pasarPendientes, descartarBorrador, verInforme, imprimir, enviarCorreo };
 })();
